@@ -1,0 +1,612 @@
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local workspace = workspace
+local character = player.Character or player.CharacterAdded:Wait()
+local humanoidRootPart = character:WaitForChild("HumanoidRootPart")
+
+local screenGui, mainFrame, closeButton, instantTpButton, statusLabel
+local savedPosition = UDim2.new(0.5, -100, 0, 50)
+
+local loopTeleportConnection, prematureDeathConnection
+local targetPosition, isLoopTeleporting, autoInProgress = nil, false, false
+
+local timerPattern1, timerPattern2, numberPattern = "%d+m%s*%d+s", "%d+:%d+", "%d+%.?%d*"
+local multipliers = {B = 1000000000, b = 1000000000, M = 1000000, m = 1000000, K = 1000, k = 1000}
+
+local netService
+pcall(function()
+    netService = require(ReplicatedStorage:WaitForChild("Packages").Net)
+end)
+
+local plotsCache, lastPlotScan = {}, 0
+local PLOT_CACHE_TIME = 2
+local pathAttempts = {
+    {"Base", "Spawn", "Attachment", "AnimalOverhead"},
+    {"Spawn", "Attachment", "AnimalOverhead"},
+    {"Attachment", "AnimalOverhead"},
+    {"AnimalOverhead"}
+}
+
+player.CharacterAdded:Connect(function(newCharacter)
+    character = newCharacter
+    humanoidRootPart = character:WaitForChild("HumanoidRootPart")
+    isLoopTeleporting = false
+    if loopTeleportConnection then
+        loopTeleportConnection:Disconnect()
+        loopTeleportConnection = nil
+    end
+end)
+
+local function parseGeneration(generationText)
+    if not generationText then return 0 end
+    local textStr = tostring(generationText)
+    if textStr:find(timerPattern1) or textStr:find(timerPattern2) then return 0 end
+    
+    local cleanText = textStr:gsub("[$,/s ]", "")
+    local number = tonumber(cleanText:match(numberPattern))
+    if not number then return 0 end
+    
+    for suffix, mult in pairs(multipliers) do
+        if textStr:find(suffix) then return number * mult end
+    end
+    return number
+end
+
+local function getTextFromObject(obj)
+    if not obj then return nil end
+    local success, value = pcall(function() return obj.Text end)
+    if success and value then return tostring(value) end
+    success, value = pcall(function() return obj.Value end)
+    if success and value then return tostring(value) end
+    success, value = pcall(function() return tostring(obj) end)
+    return success and value or nil
+end
+
+local function findPlotsInWorkspace()
+    local currentTime = tick()
+    if currentTime - lastPlotScan < PLOT_CACHE_TIME and #plotsCache > 0 then
+        return plotsCache
+    end
+    
+    plotsCache = {}
+    lastPlotScan = currentTime
+    
+    local plotsFolder = workspace:FindFirstChild("Plots")
+    if not plotsFolder then
+        for _, child in pairs(workspace:GetChildren()) do
+            if child.Name:lower():find("plot") then
+                plotsFolder = child
+                break
+            end
+        end
+    end
+    
+    if plotsFolder then
+        for _, child in pairs(plotsFolder:GetChildren()) do
+            local name = child.Name
+            if name:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") or child:IsA("Model") then
+                plotsCache[#plotsCache + 1] = child
+            end
+        end
+    end
+    
+    return plotsCache
+end
+
+local function scanSinglePodium(plot, podiumNumber)
+    local success, animalData = pcall(function()
+        local animalPodiums = plot:FindFirstChild("AnimalPodiums")
+        if not animalPodiums then
+            for _, child in pairs(plot:GetChildren()) do
+                local childName = child.Name:lower()
+                if childName:find("podium") or childName:find("animal") then
+                    animalPodiums = child
+                    break
+                end
+            end
+        end
+        if not animalPodiums then return nil end
+        
+        local podium = animalPodiums:FindFirstChild(tostring(podiumNumber))
+        if not podium then return nil end
+        
+        local animalOverhead
+        for i = 1, #pathAttempts do
+            local current = podium
+            local pathValid = true
+            for j = 1, #pathAttempts[i] do
+                current = current:FindFirstChild(pathAttempts[i][j])
+                if not current then
+                    pathValid = false
+                    break
+                end
+            end
+            if pathValid then
+                animalOverhead = current
+                break
+            end
+        end
+        if not animalOverhead then return nil end
+        
+        local generation = animalOverhead:FindFirstChild("Generation")
+        local displayName = animalOverhead:FindFirstChild("DisplayName")
+        if not generation or not displayName then return nil end
+        
+        local generationValue = getTextFromObject(generation)
+        local displayNameValue = getTextFromObject(displayName)
+        if not generationValue or not displayNameValue then return nil end
+        
+        local coords
+        local base = podium:FindFirstChild("Base")
+        if base and base:IsA("BasePart") then
+            coords = base.Position
+        else
+            for _, child in pairs(podium:GetDescendants()) do
+                if child:IsA("BasePart") then
+                    coords = child.Position
+                    break
+                end
+            end
+        end
+        if not coords then return nil end
+        
+        return {
+            generation = generationValue,
+            displayName = displayNameValue,
+            plotName = plot.Name,
+            podiumNumber = podiumNumber,
+            parsedValue = parseGeneration(generationValue),
+            coordinates = coords
+        }
+    end)
+    return success and animalData or nil
+end
+
+local function fastScan()
+    local plots = findPlotsInWorkspace()
+    if #plots == 0 then return nil end
+    
+    local highestGeneration = 0
+    local highestAnimalData = nil
+    
+    for plotIndex = 1, #plots do
+        local plot = plots[plotIndex]
+        for podiumNumber = 1, 23 do
+            local animalData = scanSinglePodium(plot, podiumNumber)
+            if animalData and animalData.parsedValue > highestGeneration then
+                highestGeneration = animalData.parsedValue
+                highestAnimalData = animalData
+            end
+        end
+    end
+    
+    return highestAnimalData
+end
+
+local function updateStatusLabel(text)
+    if statusLabel and statusLabel.Parent then
+        statusLabel.Text = tostring(text)
+    end
+end
+
+local function doLoopTeleport(position)
+    if not position or not player.Character then return end
+    local hrp = player.Character:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    
+    targetPosition = Vector3.new(position.X, position.Y + 5, position.Z)
+    isLoopTeleporting = true
+    
+    if loopTeleportConnection then loopTeleportConnection:Disconnect() end
+    
+    loopTeleportConnection = RunService.Heartbeat:Connect(function()
+        if not isLoopTeleporting or not player.Character then return end
+        local currentHrp = player.Character:FindFirstChild("HumanoidRootPart")
+        if currentHrp then
+            currentHrp.CFrame = CFrame.new(targetPosition)
+        end
+    end)
+    
+    updateStatusLabel("LOCKED TO POSITION!")
+end
+
+local function stopLoopTeleport()
+    isLoopTeleporting = false
+    targetPosition = nil
+    if loopTeleportConnection then
+        loopTeleportConnection:Disconnect()
+        loopTeleportConnection = nil
+    end
+    updateStatusLabel("Loop TP stopped")
+end
+
+local function autoEquipQuantumCloner()
+    if character then
+        local equippedTool = character:FindFirstChildOfClass("Tool")
+        if equippedTool then
+            local toolName = equippedTool.Name:lower()
+            if toolName:find("quantum") or toolName:find("clone") then
+                return true
+            end
+        end
+    end
+    
+    local backpack = player:FindFirstChild("Backpack")
+    if backpack then
+        for _, tool in pairs(backpack:GetChildren()) do
+            if tool:IsA("Tool") then
+                local toolName = tool.Name:lower()
+                if toolName:find("quantum") or toolName:find("clone") then
+                    if character and character:FindFirstChildOfClass("Humanoid") then
+                        character.Humanoid:EquipTool(tool)
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function instantClone()
+    spawn(function()
+        if netService then
+            pcall(function()
+                netService:RemoteEvent("UseItem"):FireServer()
+            end)
+        end
+        
+        if character then
+            local equippedTool = character:FindFirstChildOfClass("Tool")
+            if equippedTool and equippedTool.Name:lower():find("quantum") then
+                pcall(function()
+                    equippedTool:Activate()
+                end)
+            end
+        end
+    end)
+end
+
+local function forceReset()
+    if character and character:FindFirstChild("Humanoid") then
+        local humanoid = character.Humanoid
+        pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.Dead) end)
+        pcall(function() humanoid.Health = 0 end)
+        pcall(function() humanoid:TakeDamage(humanoid.MaxHealth + 100) end)
+    else
+        pcall(function() player:LoadCharacter() end)
+    end
+end
+
+local function handlePrematureDeath()
+    if autoInProgress then
+        updateStatusLabel("Premature death - placing clone...")
+        
+        spawn(function()
+            wait(0.15)
+            for i = 1, 5 do
+                instantClone()
+                wait(0.15)
+            end
+            
+            stopLoopTeleport()
+            
+            local respawnStart = tick()
+            repeat wait(0.03) until player.Character and player.Character:FindFirstChild("HumanoidRootPart") and tick() - respawnStart > 0.5
+            
+            character = player.Character
+            humanoidRootPart = character:WaitForChild("HumanoidRootPart")
+            
+            wait(1.5)
+            
+            local cloneFound = false
+            for attempts = 1, 6 do
+                for _, obj in pairs(workspace:GetChildren()) do
+                    if obj.Name:find(tostring(player.UserId) .. "_Clone") then
+                        cloneFound = true
+                        break
+                    end
+                end
+                if cloneFound then break end
+                wait(0.2)
+            end
+            
+            if cloneFound then
+                if autoEquipQuantumCloner() then
+                    updateStatusLabel("Swapping with clone...")
+                    wait(0.6)
+                    
+                    if netService then
+                        pcall(function()
+                            netService:RemoteEvent("QuantumCloner/OnTeleport"):FireServer()
+                            updateStatusLabel("Complete!")
+                        end)
+                    end
+                end
+            else
+                updateStatusLabel("Clone not found after premature death")
+            end
+            
+            autoInProgress = false
+            wait(1)
+            updateStatusLabel("Ready")
+        end)
+    end
+end
+
+local function runFullAuto()
+    if autoInProgress then 
+        updateStatusLabel("Already running...")
+        return 
+    end
+    
+    spawn(function()
+        autoInProgress = true
+        updateStatusLabel("Scanning...")
+        
+        local bestAnimal = fastScan()
+        if not bestAnimal then
+            updateStatusLabel("No animals found")
+            autoInProgress = false
+            return
+        end
+        
+        updateStatusLabel("Found: " .. bestAnimal.displayName)
+        wait(0.15)
+        
+        updateStatusLabel("Equipping cloner...")
+        local equipped = autoEquipQuantumCloner()
+        if not equipped then
+            updateStatusLabel("No cloner - continuing anyway")
+        else
+            updateStatusLabel("Cloner equipped!")
+        end
+        wait(0.3)
+        
+        if character and character:FindFirstChild("Humanoid") then
+            prematureDeathConnection = character.Humanoid.Died:Connect(handlePrematureDeath)
+        end
+        
+        updateStatusLabel("Teleporting...")
+        doLoopTeleport(bestAnimal.coordinates)
+        wait(1.5)
+        
+        updateStatusLabel("Locking position...")
+        
+        local positionLockStart = tick()
+        while tick() - positionLockStart < 3 do
+            if character and character:FindFirstChild("HumanoidRootPart") then
+                local hrp = character.HumanoidRootPart
+                hrp.CFrame = CFrame.new(targetPosition)
+                hrp.Velocity = Vector3.new(0, 0, 0)
+                hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+                hrp.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+                hrp.Anchored = true
+                wait(0.03)
+                hrp.Anchored = false
+            else
+                break
+            end
+        end
+        
+        updateStatusLabel("Syncing with server...")
+        wait(1)
+        
+        if character and character:FindFirstChild("HumanoidRootPart") then
+            local hrp = character.HumanoidRootPart
+            hrp.CFrame = CFrame.new(targetPosition)
+            hrp.Velocity = Vector3.new(0, 0, 0)
+            hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+            hrp.Anchored = true
+            wait(0.5)
+            hrp.Anchored = false
+        end
+        
+        if not autoInProgress then return end
+        
+        if prematureDeathConnection then
+            prematureDeathConnection:Disconnect()
+            prematureDeathConnection = nil
+        end
+        
+        updateStatusLabel("Resetting...")
+        forceReset()
+        
+        wait(0.2)
+        updateStatusLabel("Placing clone...")
+        for i = 1, 5 do
+            instantClone()
+            wait(0.15)
+        end
+        
+        wait(0.8)
+        updateStatusLabel("Waiting for respawn...")
+        stopLoopTeleport()
+        
+        local respawnStart = tick()
+        repeat wait(0.03) until player.Character and player.Character:FindFirstChild("HumanoidRootPart") and tick() - respawnStart > 0.5
+        
+        character = player.Character
+        humanoidRootPart = character:WaitForChild("HumanoidRootPart")
+        
+        wait(1.5)
+        
+        updateStatusLabel("Checking for clone...")
+        local cloneFound = false
+        for attempts = 1, 6 do
+            for _, obj in pairs(workspace:GetChildren()) do
+                if obj.Name:find(tostring(player.UserId) .. "_Clone") then
+                    cloneFound = true
+                    break
+                end
+            end
+            if cloneFound then break end
+            wait(0.2)
+        end
+        
+        if not cloneFound then
+            updateStatusLabel("Clone not found")
+            autoInProgress = false
+            return
+        end
+        
+        updateStatusLabel("Re-equipping cloner...")
+        if not autoEquipQuantumCloner() then
+            updateStatusLabel("Failed to equip cloner")
+            autoInProgress = false
+            return
+        end
+        
+        updateStatusLabel("Swapping with clone...")
+        wait(0.6)
+        
+        if netService then
+            pcall(function()
+                netService:RemoteEvent("QuantumCloner/OnTeleport"):FireServer()
+                updateStatusLabel("Complete!")
+            end)
+        else
+            updateStatusLabel("NetService not found")
+        end
+        
+        autoInProgress = false
+        wait(1)
+        updateStatusLabel("Ready")
+    end)
+end
+
+local function showNotification()
+    spawn(function()
+        local notifGui = Instance.new("ScreenGui")
+        notifGui.Name = "ScannerNotification"
+        notifGui.Parent = playerGui
+        
+        local notifFrame = Instance.new("Frame")
+        notifFrame.Size = UDim2.new(0, 200, 0, 40)
+        notifFrame.Position = UDim2.new(1, -220, 1, -60)
+        notifFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+        notifFrame.BorderSizePixel = 0
+        notifFrame.Parent = notifGui
+        
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 8)
+        corner.Parent = notifFrame
+        
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = Color3.fromRGB(255, 215, 0)
+        stroke.Thickness = 2
+        stroke.Parent = notifFrame
+        
+        local notifText = Instance.new("TextLabel")
+        notifText.Size = UDim2.new(1, 0, 1, 0)
+        notifText.BackgroundTransparency = 1
+        notifText.Text = "PRESS J TO REOPEN"
+        notifText.TextColor3 = Color3.fromRGB(255, 215, 0)
+        notifText.TextScaled = true
+        notifText.Font = Enum.Font.SourceSansBold
+        notifText.Parent = notifFrame
+        
+        wait(3)
+        notifGui:Destroy()
+    end)
+end
+
+local function createGUI()
+    screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "ScannerGUI"
+    screenGui.Parent = playerGui
+    screenGui.ResetOnSpawn = false
+    
+    mainFrame = Instance.new("Frame")
+    mainFrame.Size = UDim2.new(0, 200, 0, 60)
+    mainFrame.Position = savedPosition
+    mainFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    mainFrame.BorderSizePixel = 0
+    mainFrame.Active = true
+    mainFrame.Draggable = true
+    mainFrame.Parent = screenGui
+    
+    local mainCorner = Instance.new("UICorner")
+    mainCorner.CornerRadius = UDim.new(0, 12)
+    mainCorner.Parent = mainFrame
+    
+    local mainStroke = Instance.new("UIStroke")
+    mainStroke.Color = Color3.fromRGB(255, 215, 0)
+    mainStroke.Thickness = 3
+    mainStroke.Parent = mainFrame
+    
+    closeButton = Instance.new("TextButton")
+    closeButton.Size = UDim2.new(0, 18, 0, 18)
+    closeButton.Position = UDim2.new(1, -23, 0, 5)
+    closeButton.BackgroundColor3 = Color3.fromRGB(255, 215, 0)
+    closeButton.BorderSizePixel = 0
+    closeButton.Text = "×"
+    closeButton.TextColor3 = Color3.fromRGB(0, 0, 0)
+    closeButton.TextScaled = true
+    closeButton.Font = Enum.Font.SourceSansBold
+    closeButton.Parent = mainFrame
+    
+    local closeCorner = Instance.new("UICorner")
+    closeCorner.CornerRadius = UDim.new(0, 3)
+    closeCorner.Parent = closeButton
+    
+    statusLabel = Instance.new("TextLabel")
+    statusLabel.Size = UDim2.new(1, -30, 0, 12)
+    statusLabel.Position = UDim2.new(0, 8, 0, 8)
+    statusLabel.BackgroundTransparency = 1
+    statusLabel.Text = "Ready"
+    statusLabel.TextColor3 = Color3.fromRGB(255, 215, 0)
+    statusLabel.TextScaled = true
+    statusLabel.Font = Enum.Font.SourceSansBold
+    statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+    statusLabel.Parent = mainFrame
+    
+    instantTpButton = Instance.new("TextButton")
+    instantTpButton.Size = UDim2.new(1, -16, 0, 28)
+    instantTpButton.Position = UDim2.new(0, 8, 0, 25)
+    instantTpButton.BackgroundColor3 = Color3.fromRGB(255, 215, 0)
+    instantTpButton.BorderSizePixel = 0
+    instantTpButton.Text = "INSTANT TP"
+    instantTpButton.TextColor3 = Color3.fromRGB(0, 0, 0)
+    instantTpButton.TextScaled = true
+    instantTpButton.Font = Enum.Font.SourceSansBold
+    instantTpButton.Parent = mainFrame
+    
+    local buttonCorner = Instance.new("UICorner")
+    buttonCorner.CornerRadius = UDim.new(0, 8)
+    buttonCorner.Parent = instantTpButton
+    
+    mainFrame:GetPropertyChangedSignal("Position"):Connect(function()
+        savedPosition = mainFrame.Position
+    end)
+    
+    instantTpButton.MouseButton1Click:Connect(runFullAuto)
+    
+    closeButton.MouseButton1Click:Connect(function()
+        savedPosition = mainFrame.Position
+        autoInProgress = false
+        if prematureDeathConnection then
+            prematureDeathConnection:Disconnect()
+            prematureDeathConnection = nil
+        end
+        stopLoopTeleport()
+        screenGui:Destroy()
+        screenGui = nil
+        showNotification()
+    end)
+end
+
+UserInputService.InputBegan:Connect(function(key, gameProcessed)
+    if gameProcessed then return end
+    if key.KeyCode == Enum.KeyCode.J and not screenGui then
+        createGUI()
+    end
+end)
+
+createGUI()
+_G.scan = fastScan
